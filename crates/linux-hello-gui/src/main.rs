@@ -423,6 +423,8 @@ impl LinuxHelloGuiApp {
             w.stop();
         }
         self.is_enrolling = false;
+        self.camera_texture = None;
+        self.latest_frame = None;
     }
 
     fn start_enrollment(&mut self, ctx: &egui::Context) {
@@ -670,6 +672,9 @@ impl LinuxHelloGuiApp {
                     self.update_camera_texture(ctx, &packet);
                     if self.active_tab == ActiveTab::Enroll && self.is_enrolling {
                         self.process_enrollment_frame(&packet);
+                        if self.worker.is_none() {
+                            break;
+                        }
                     } else if self.active_tab == ActiveTab::Enroll {
                         if let Some(face) = packet.faces.first() {
                             let (yaw, pitch) = face.estimated_pose_ratios();
@@ -704,8 +709,12 @@ impl LinuxHelloGuiApp {
                 WorkerEvent::Error(e) => {
                     self.set_banner(e, true);
                     self.stop_camera();
+                    break;
                 }
-                WorkerEvent::Stopped => {}
+                WorkerEvent::Stopped => {
+                    self.stop_camera();
+                    break;
+                }
             }
         }
     }
@@ -1056,6 +1065,8 @@ impl LinuxHelloGuiApp {
                             .clicked()
                         {
                             self.stop_camera();
+                            self.enroll_guidance =
+                                "Click 'Start Enrollment' to begin camera capture.".to_string();
                         }
                     } else if ui
                         .add_sized(
