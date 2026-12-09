@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use linux_hello_camera::{discover_cameras, CameraStream};
@@ -10,7 +11,8 @@ use crate::protocol::{Request, Response};
 pub struct HelloService {
     engine: FaceEngine,
     storage: Storage,
-    camera_path: PathBuf,
+    preferred_cam: Option<PathBuf>,
+    camera_path: Mutex<PathBuf>,
     threshold: f32,
     lock: Mutex<()>,
 }
@@ -42,10 +44,66 @@ impl HelloService {
         Ok(HelloService {
             engine,
             storage,
-            camera_path,
+            preferred_cam: preferred_cam.map(Path::to_path_buf),
+            camera_path: Mutex::new(camera_path),
             threshold: threshold.unwrap_or(DEFAULT_COSINE_THRESHOLD),
             lock: Mutex::new(()),
         })
+    }
+
+    fn current_camera_path(&self) -> PathBuf {
+        self.camera_path
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
+    }
+
+    fn open_camera_with_retry(
+        &self,
+        max_wait: Duration,
+    ) -> Result<CameraStream, (PathBuf, linux_hello_camera::CameraError)> {
+        let mut cam_path = self.current_camera_path();
+
+        // Fast path: camera is already ready at its known path
+        match CameraStream::open(&cam_path, 640, 400) {
+            Ok(stream) => return Ok(stream),
+            Err(first_err) => {
+                if max_wait.is_zero() {
+                    return Err((cam_path, first_err));
+                }
+
+                let deadline = Instant::now() + max_wait;
+                let mut last_err = first_err;
+
+                while Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(150));
+
+                    // If no explicit --camera was pinned, re-discover in case /dev/videoX renumbered after suspend
+                    if self.preferred_cam.is_none() {
+                        if let Some(ir_cam) = discover_cameras().into_iter().find(|c| c.is_ir) {
+                            if ir_cam.path != cam_path {
+                                log::info!(
+                                    "IR camera path updated from {:?} to {:?}",
+                                    cam_path,
+                                    ir_cam.path
+                                );
+                                cam_path = ir_cam.path;
+                                if let Ok(mut guard) = self.camera_path.lock() {
+                                    *guard = cam_path.clone();
+                                }
+                            }
+                        }
+                    }
+
+                    match CameraStream::open(&cam_path, 640, 400) {
+                        Ok(stream) => return Ok(stream),
+                        Err(e) => last_err = e,
+                    }
+                }
+
+                Err((cam_path, last_err))
+            }
+        }
     }
 
     pub fn handle_request(&self, request: Request) -> Response {
@@ -88,17 +146,19 @@ impl HelloService {
             }
         };
 
-        let mut stream = match CameraStream::open(&self.camera_path, 640, 400) {
+        let start_time = Instant::now();
+        let timeout = Duration::from_millis(timeout_ms);
+        let open_retry_budget = Duration::from_millis(1500).min(timeout / 2);
+
+        let mut stream = match self.open_camera_with_retry(open_retry_budget) {
             Ok(s) => s,
-            Err(e) => {
+            Err((path, e)) => {
                 return Response::Error {
-                    message: format!("Failed to open camera {:?}: {}", self.camera_path, e),
+                    message: format!("Failed to open camera {:?}: {}", path, e),
                 };
             }
         };
 
-        let start_time = Instant::now();
-        let timeout = Duration::from_millis(timeout_ms);
         let mut best_score = -1.0f32;
 
         while start_time.elapsed() < timeout {
@@ -154,11 +214,11 @@ impl HelloService {
     }
 
     fn enroll(&self, username: &str, label: &str) -> Response {
-        let mut stream = match CameraStream::open(&self.camera_path, 640, 400) {
+        let mut stream = match self.open_camera_with_retry(Duration::from_millis(1500)) {
             Ok(s) => s,
-            Err(e) => {
+            Err((path, e)) => {
                 return Response::Error {
-                    message: format!("Failed to open camera {:?}: {}", self.camera_path, e),
+                    message: format!("Failed to open camera {:?}: {}", path, e),
                 };
             }
         };
@@ -220,13 +280,25 @@ impl HelloService {
 
     fn status(&self) -> Response {
         let cams = discover_cameras();
-        let camera_found = cams.iter().any(|c| c.path == self.camera_path);
+        let mut cam_path = self.current_camera_path();
+        let mut camera_found = cams.iter().any(|c| c.path == cam_path);
+
+        if !camera_found && self.preferred_cam.is_none() {
+            if let Some(ir_cam) = cams.into_iter().find(|c| c.is_ir) {
+                cam_path = ir_cam.path;
+                if let Ok(mut guard) = self.camera_path.lock() {
+                    *guard = cam_path.clone();
+                }
+                camera_found = true;
+            }
+        }
+
         let enrolled_users = self.storage.list_users().unwrap_or_default();
 
         Response::StatusResult {
             ready: true,
             camera_found,
-            camera_path: self.camera_path.to_string_lossy().into_owned(),
+            camera_path: cam_path.to_string_lossy().into_owned(),
             enrolled_users,
         }
     }
